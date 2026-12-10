@@ -2,18 +2,39 @@
 // Usta Topish — bitta fayl: server + ichiga joylangan sayt. Tashqi kutubxona kerak emas (faqat Node 18+).
 const http = require("http"), fs = require("fs"), path = require("path");
 const PORT = process.env.PORT || 3000;
-// Ustalar bazasi KOD ichida emas, alohida papkada saqlanadi. Render'da bu papka Disk bo‘lishi shart (README'ga qarang).
+// BAZA: Supabase (bepul, doimiy) yoki, u sozlanmagan bo‘lsa, lokal fayl (faqat kompyuterda sinash uchun).
+const SB_URL = (process.env.SUPABASE_URL || "").replace(/\/+$/, ""), SB_KEY = process.env.SUPABASE_KEY || "";
+const USE_SB = !!(SB_URL && SB_KEY);
 const DIR = process.env.DATA_DIR || path.join(__dirname, "data");
 const FILE = path.join(DIR, "ustalar.json"), BAK = FILE + ".bak";
-fs.mkdirSync(DIR, { recursive: true });
+const sbH = { apikey: SB_KEY, Authorization: "Bearer " + SB_KEY, "Content-Type": "application/json" };
+let DB = [], loaded = false;
 
 function readJson(f) { try { const a = JSON.parse(fs.readFileSync(f, "utf8")); return Array.isArray(a) ? a : null; } catch (e) { return null; } }
-let DB = readJson(FILE) || readJson(BAK) || [];
-function save() {
+function saveFile(arr) {
   const tmp = FILE + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(DB));
+  fs.writeFileSync(tmp, JSON.stringify(arr));
   if (fs.existsSync(FILE)) fs.copyFileSync(FILE, BAK);
   fs.renameSync(tmp, FILE);
+}
+async function load() {
+  if (USE_SB) {
+    const r = await fetch(SB_URL + "/rest/v1/ustalar?select=*&order=t.asc&limit=100000", { headers: sbH });
+    if (!r.ok) throw new Error("Supabase o‘qish xatosi: " + r.status);
+    DB = await r.json();
+  } else {
+    fs.mkdirSync(DIR, { recursive: true });
+    DB = readJson(FILE) || readJson(BAK) || [];
+  }
+  loaded = true;
+  console.log("Baza: " + (USE_SB ? "Supabase" : FILE) + ", ustalar: " + DB.length);
+}
+(function tryLoad() { load().catch(e => { console.error(e.message); setTimeout(tryLoad, 5000); }); })();
+async function insert(rec) {
+  if (!USE_SB) { saveFile(DB.concat(rec)); return; }
+  const r = await fetch(SB_URL + "/rest/v1/ustalar", { method: "POST", headers: { ...sbH, Prefer: "return=minimal" }, body: JSON.stringify(rec) });
+  if (r.status === 409) { const e = new Error("dup"); e.dup = true; throw e; }
+  if (!r.ok) throw new Error("Supabase yozish xatosi: " + r.status + " " + await r.text());
 }
 // Mijozlarga aniq uy manzili ketmasligi uchun koordinata ~100 m aniqlikkacha yaxlitlanadi.
 const r3 = x => Math.round(x * 1000) / 1000;
@@ -34,13 +55,17 @@ const server = http.createServer((req, res) => {
     res.end(typeof body === "string" ? body : JSON.stringify(body));
   };
   if (req.method === "GET" && (url === "/" || url === "/index.html")) return send(200, HTML, "text/html; charset=utf-8");
-  if (req.method === "GET" && url === "/api/ustalar") return send(200, DB.map(pub));
-  if (req.method === "GET" && url === "/healthz") return send(200, { ok: true, n: DB.length });
+  if (req.method === "GET" && url === "/api/ustalar") return loaded ? send(200, DB.map(pub)) : send(503, { xato: "Yuklanmoqda" });
+  if (req.method === "GET" && url === "/healthz") {
+    (USE_SB ? fetch(SB_URL + "/rest/v1/ustalar?select=id&limit=1", { headers: sbH }).then(r => r.ok) : Promise.resolve(true))
+      .catch(() => false).then(ok => send(ok ? 200 : 503, { ok, n: DB.length, baza: USE_SB ? "supabase" : "fayl" }));
+    return;
+  }
   if (req.method === "POST" && url === "/api/ustalar") {
     const ip = (req.headers["x-forwarded-for"] || "").split(",")[0].trim() || req.socket.remoteAddress;
     let b = "";
     req.on("data", c => { b += c; if (b.length > 1e4) req.destroy(); });
-    req.on("end", () => {
+    req.on("end", async () => {
       if (limited(ip)) return send(429, { xato: "Juda ko’p urinish. Birozdan keyin qayta urinib ko’ring." });
       let j; try { j = JSON.parse(b); } catch (e) { return send(400, { xato: "Noto’g’ri so’rov" }); }
       const cat = Number(j.cat);
@@ -56,8 +81,12 @@ const server = http.createServer((req, res) => {
       if (!(Math.abs(lat) <= 90 && Math.abs(lng) <= 180) || (lat === 0 && lng === 0)) return send(400, { xato: "Joylashuv noto’g’ri" });
       if (DB.some(m => m.phone === phone && m.cat === cat)) return send(409, { xato: "Bu raqam shu bo’limda allaqachon ro’yxatda" });
       const rec = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), cat, name, phone, tg, lat, lng, t: Date.now() };
+      if (!loaded) return send(503, { xato: "Server ishga tushmoqda, birozdan keyin urinib ko’ring" });
+      try { await insert(rec); } catch (e) {
+        if (e.dup) return send(409, { xato: "Bu raqam shu bo’limda allaqachon ro’yxatda" });
+        console.error(e); return send(500, { xato: "Saqlashda xatolik" });
+      }
       DB.push(rec);
-      try { save(); } catch (e) { DB.pop(); console.error(e); return send(500, { xato: "Saqlashda xatolik" }); }
       send(201, pub(rec));
     });
     return;
@@ -211,11 +240,11 @@ $("#rs").onclick=function(){var n=$("#rn").value.trim(),p=$("#rp").value.trim();
 var btn=$("#rs");btn.disabled=true;btn.style.opacity=.6;var c=+$("#rc").value;
 fetch("/api/ustalar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({cat:c,name:n,phone:p,tg:$("#rt").value.trim(),lat:reg.lat,lng:reg.lng})}).then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j}})}).then(function(x){if(!x.ok){toast(x.j.xato||"Xatolik yuz berdi");btn.disabled=false;btn.style.opacity=1;return}DB.push(x.j);cur=c;F={};reg={lat:null,lng:null};rad=0;view="list";render();toast("Siz ro’yxatga qo’shildingiz")}).catch(function(){toast("Server bilan aloqa yo’q");btn.disabled=false;btn.style.opacity=1})}}}
 $("#n1").onclick=function(){view="home";render()};$("#n2").onclick=function(){view="reg";render()};
-function pull(){fetch("/api/ustalar",{cache:"no-store"}).then(function(r){return r.json()}).then(function(a){if(!Array.isArray(a))return;var ch=a.length!==DB.length;DB=a;if(ch&&view!=="reg")render()}).catch(function(){})}
+function pull(){fetch("/api/ustalar",{cache:"no-store"}).then(function(r){return r.json()}).then(function(a){if(!Array.isArray(a)){setTimeout(pull,3000);return}var ch=a.length!==DB.length;DB=a;if(ch&&view!=="reg")render()}).catch(function(){})}
 render();pull();locate(setMe);setInterval(function(){if(!document.hidden)pull()},30000);
 </script>
 </body>
 </html>
 `;
 
-server.listen(PORT, () => console.log("Usta Topish ishga tushdi: port " + PORT + ", baza: " + FILE + " (" + DB.length + " usta)"));
+server.listen(PORT, () => console.log("Usta Topish ishga tushdi: port " + PORT));
