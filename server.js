@@ -7,7 +7,8 @@ const SB_URL = (process.env.SUPABASE_URL || "").replace(/\/+$/, ""), SB_KEY = pr
 const USE_SB = !!(SB_URL && SB_KEY);
 const DIR = process.env.DATA_DIR || path.join(__dirname, "data");
 const FILE = path.join(DIR, "ustalar.json"), BAK = FILE + ".bak";
-const sbH = { apikey: SB_KEY, Authorization: "Bearer " + SB_KEY, "Content-Type": "application/json" };
+// Yangi kalitlar (sb_secret_...) faqat apikey sarlavhasida yuboriladi; eski JWT kalit (service_role) ikkalasida ham.
+const sbH = SB_KEY.startsWith("sb_") ? { apikey: SB_KEY, "Content-Type": "application/json" } : { apikey: SB_KEY, Authorization: "Bearer " + SB_KEY, "Content-Type": "application/json" };
 let DB = [], loaded = false;
 
 function readJson(f) { try { const a = JSON.parse(fs.readFileSync(f, "utf8")); return Array.isArray(a) ? a : null; } catch (e) { return null; } }
@@ -29,7 +30,8 @@ async function load() {
   loaded = true;
   console.log("Baza: " + (USE_SB ? "Supabase" : FILE) + ", ustalar: " + DB.length);
 }
-(function tryLoad() { load().catch(e => { console.error(e.message); setTimeout(tryLoad, 5000); }); })();
+if (USE_SB) console.log("Supabase manzili: " + SB_URL + " | kalit turi: " + (SB_KEY.startsWith("sb_secret_") ? "sb_secret" : SB_KEY.startsWith("sb_publishable_") ? "PUBLISHABLE (noto‘g‘ri, Secret kerak)" : SB_KEY.startsWith("eyJ") ? "JWT" : "NOMA’LUM"));
+(function tryLoad() { load().catch(e => { console.error("Supabase'ga ulanib bo‘lmadi:", e.message, e.cause ? (e.cause.code || e.cause.message) : ""); setTimeout(tryLoad, 5000); }); })();
 async function insert(rec) {
   if (!USE_SB) { saveFile(DB.concat(rec)); return; }
   const r = await fetch(SB_URL + "/rest/v1/ustalar", { method: "POST", headers: { ...sbH, Prefer: "return=minimal" }, body: JSON.stringify(rec) });
